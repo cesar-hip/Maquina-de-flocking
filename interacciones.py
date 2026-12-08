@@ -1,6 +1,6 @@
 """Reglas de interacción. Cada calcular() devuelve un vector por partícula."""
 import numpy as np
-
+import torch
 
 # ATRACCIÓN GRAVITACIONAL
 # Suma atracciones entre vecinas, con límite de alcance y saturación a corta distancia.
@@ -28,6 +28,44 @@ class Gravedad:
             influencia[i] = self.intensidad * np.sum(
                 diferencia[vecinas] / denominador[:, None], axis=0)
         return influencia
+
+    def calcular_paralelo(self, posiciones, direcciones=None, activas=None, device=None):
+
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        post_t = torch.tensor(posiciones, dtype=torch.float32, device=device)
+        act_t = torch.tensor(activas > 0.5, dtype=torch.bool, device=device)
+
+
+        sin_batch = post_t.ndim == 2
+        if sin_batch:
+            post_t = post_t.unsqueeze(0)
+            if act_t is not None:
+                act_t = act_t.unsqueeze(0)
+
+        diferencia = post_t.unsqueeze(1) - post_t.unsqueeze(2)
+        distancia = torch.linalg.norm(diferencia, dim=-1)
+
+        vecinas = (distancia > 1e-8) & (distancia < self.radio)
+        if act_t is not None:
+            vecinas = vecinas & act_t.unsqueeze(2) & act_t.unsqueeze(1)
+
+        r_segura = torch.clamp(distancia, min=1e-8)
+        r_efectiva = torch.clamp(r_segura, min=self.distancia_minima)
+        denominador = (r_segura * (r_efectiva ** 2)).unsqueeze(-1)
+
+        contribuciones = torch.where(
+            vecinas.unsqueeze(-1),
+            diferencia / denominador,
+            torch.zeros_like(diferencia)
+        )
+
+        influencia = self.intensidad * contribuciones.sum(dim=2)
+
+        if act_t is not None:
+            influencia = influencia * act_t.unsqueeze(-1).to(influencia.dtype)
+
+        return influencia.squeeze(0) if sin_batch else influencia
 
 
 # COHESIÓN POR POSICIONES

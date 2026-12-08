@@ -326,20 +326,31 @@ class Tractografia:
         return caminos, aceptadas
 
 
-    def _caminar_con_maquina (self, posiciones, direcciones, rng, idx, sentido='pos', estocastico=True):
-        """Propaga un grupo en un sentido, guarda tensores (T, N, 196) y (T, N, 724) y devuelve trayectorias."""
-        posiciones, direcciones = posiciones.copy(), direcciones.copy()
-        anteriores = direcciones.copy()
+    def _caminar_con_maquina(self, posiciones, direcciones, rng, idx, sentido='pos', estocastico=True):
+        """Propaga un grupo en un sentido manteniendo el estado y la física en GPU con precisión float64."""
+        device = next(self.model.parameters()).device
         n_particulas = len(posiciones)
-        activas = np.ones(n_particulas, dtype=bool)
-        aceptadas = np.zeros(n_particulas, dtype=bool)
-        caminos = [[p.copy()] for p in posiciones]
         usar_destino = self.mask2 is not None and not np.array_equal(self.mask, self.mask2)
 
-        device = next(self.model.parameters()).device
+        # Tensores de estado en GPU en float64 para reproducir exactamente los bordes de vóxel de CPU
+        pos_t = torch.as_tensor(posiciones, dtype=torch.float64, device=device).clone()
+        dir_t = torch.as_tensor(direcciones, dtype=torch.float64, device=device).clone()
+        ant_t = dir_t.clone()
+        activas_t = torch.ones(n_particulas, dtype=torch.bool, device=device)
+        aceptadas_t = torch.zeros(n_particulas, dtype=torch.bool, device=device)
 
+        # Recursos estáticos en GPU para evitar transferencias en cada paso
+        vertices_t = torch.as_tensor(self.sphere.vertices, dtype=torch.float64, device=device)
+        mask_t = torch.as_tensor(self.mask > 0, dtype=torch.bool, device=device)
+        mask2_t = torch.as_tensor(self.mask2 > 0, dtype=torch.bool, device=device) if usar_destino else None
+        shape_t = torch.tensor(self.mask.shape, dtype=torch.long, device=device)
 
-        # Hiperparámetros físicos constantes (5 valores)
+        # Generador aleatorio en GPU para muestreo estocástico reproducible
+        gen_gpu = torch.Generator(device=device)
+        gen_gpu.manual_seed(int(rng.integers(0, 2**31 - 1)))
+
+        caminos = [[p.copy()] for p in posiciones]
+
         params_fisicos = np.array([
             self.interaccion.distancia_minima,
             self.interaccion.radio,
@@ -348,112 +359,138 @@ class Tractografia:
             self.exponente_colinealidad
         ], dtype=np.float32)
 
-        for i, posicion in enumerate(posiciones):
-            indice = self._indice(posicion)
-            activas[i] = self._dentro(indice) and self.mask[tuple(indice)]
+        # Validación inicial de semillas en GPU (equivalente exacto a _indice y _dentro)
+        indices_ini = (torch.sign(pos_t) * torch.floor(torch.abs(pos_t) + 0.5)).long()
+        dentro_ini = (indices_ini >= 0).all(dim=1) & (indices_ini < shape_t).all(dim=1)
+        idx_seguros = torch.clamp(indices_ini, torch.zeros_like(shape_t), shape_t - 1)
+        activas_t = dentro_ini & mask_t[idx_seguros[:, 0], idx_seguros[:, 1], idx_seguros[:, 2]]
 
         for _ in range(self.max_pasos):
-            ids = np.flatnonzero(activas)
-            if not len(ids):
+            if not activas_t.any():
                 break
 
-            # 1. Influencia colectiva calculada solo entre partículas activas
-            copia_pos, copia_dir = posiciones[ids].copy(), direcciones[ids].copy()
-            copia_pos.setflags(write=False)
-            copia_dir.setflags(write=False)
-            influencia = np.array(self.interaccion.calcular(copia_pos, copia_dir), dtype=float)
-            if influencia.shape != (len(ids), 3) or not np.all(np.isfinite(influencia)):
-                raise ValueError('calcular() debe devolver vectores finitos de forma (N,3)')
+            # 1. Influencia colectiva calculada 100% en GPU
+            influencia_t = self.interaccion.calcular_paralelo(
+                posiciones=pos_t,
+                direcciones=dir_t,
+                activas=activas_t,
+                device=device
+            ).to(torch.float64)  # Tensor (N, 3) en device
 
-            mapa_fila = np.full(n_particulas, -1, dtype=int)
-            mapa_fila[ids] = np.arange(len(ids))
+            # 2. Construcción de características (lectura de vecinos/picos)
+            pos_cpu = pos_t.cpu().numpy()
+            dir_cpu = dir_t.cpu().numpy()
+            ant_cpu = ant_t.cpu().numpy()
+            activas_cpu = activas_t.cpu().numpy()
 
             X_paso = np.zeros((n_particulas, 196), dtype=np.float32)
-            # 2. Paso de cada partícula manteniendo dimensiones fijas
-            for i in range(n_particulas):
-                if activas[i]:
-                    candidatas, diferencia_out, amplitudes_out = self._get_candidatos(
-                        posiciones[i], direcciones[i], anteriores[i]
-                    )
+            sin_picos = np.zeros(n_particulas, dtype=bool)
 
-                    if np.all(amplitudes_out <= 0):
-                        activas[i], aceptadas[i] = False, not usar_destino
-                        direcciones[i] = 0.0
-                        continue
+            for i in np.flatnonzero(activas_cpu):
+                candidatas, diferencia_out, amplitudes_out = self._get_candidatos(
+                    pos_cpu[i], dir_cpu[i], ant_cpu[i]
+                )
+                if np.all(amplitudes_out <= 0):
+                    sin_picos[i] = True
+                    continue
 
-                    # Empaquetar exactamente 196 características en orden limpio
-                    fv = np.zeros(196, dtype=np.float32)
-                    fv[0:3]     = posiciones[i]                  # (3,) Posición actual
-                    fv[3:6]     = anteriores[i]                # (3,) Dirección anterior
-                    fv[6:30]    = diferencia_out.ravel()      # (24,) Vectores a 8 vecinos
-                    fv[30:150]  = candidatas.ravel()          # (120,) 40 picos PDD (x,y,z)
-                    fv[150:190] = amplitudes_out              # (40,) 40 amplitudes
-                    fv[190:195] = params_fisicos              # (5,) r_min, r_max, escala_dist, exp_alin, exp_col
-                    fv[195]     = 1.0      # (1,) Indicador activo (1.0 o 0.0)
+                X_paso[i, 0:3]     = pos_cpu[i]
+                X_paso[i, 3:6]     = ant_cpu[i]
+                X_paso[i, 6:30]    = diferencia_out.ravel()
+                X_paso[i, 30:150]  = candidatas.ravel()
+                X_paso[i, 150:190] = amplitudes_out
+                X_paso[i, 190:195] = params_fisicos
+                X_paso[i, 195]     = 1.0
 
-                    X_paso[i] = fv
+            if sin_picos.any():
+                sin_picos_t = torch.from_numpy(sin_picos).to(device)
+                activas_t[sin_picos_t] = False
+                dir_t[sin_picos_t] = 0.0
+                if not usar_destino:
+                    aceptadas_t[sin_picos_t] = True
 
-            if not np.any(activas):
+            if not activas_t.any():
                 break
 
+            # 3. Inferencia neuronal (float32) y actualización cinemática (float64) en GPU
             with torch.no_grad():
                 x_tensor = torch.from_numpy(X_paso).unsqueeze(0).to(device)
-                logits = self.model(x_tensor)
-                probs_batch = torch.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
+                logits = self.model(x_tensor).squeeze(0)  # (N, 724)
+                probs = torch.softmax(logits, dim=-1)
+                probs = torch.clamp(probs, min=0.0)
+                suma = probs.sum(dim=-1, keepdim=True)
 
-            for i in range(n_particulas):
-                if not activas[i]:
-                    continue
+                validas_prob = activas_t & (suma.squeeze(-1) > 0) & torch.isfinite(suma.squeeze(-1))
+                invalidas_prob = activas_t & ~validas_prob
+                if invalidas_prob.any():
+                    activas_t[invalidas_prob] = False
+                    dir_t[invalidas_prob] = 0.0
+                    if not usar_destino:
+                        aceptadas_t[invalidas_prob] = True
 
-                probs = probs_batch[i]
-                probs = np.maximum(probs, 0.0)
-                suma = probs.sum()
+                if not activas_t.any():
+                    break
 
-                if suma <= 0 or not np.isfinite(suma):
-                    activas[i], aceptadas[i] = False, not usar_destino
-                    direcciones[i] = 0.0
-                    continue
-                probs /= suma
-
+                probs_norm = probs / torch.clamp(suma, min=1e-12)
                 if estocastico:
-                    idx_vertice = rng.choice(len(probs), p=probs)
+                    idx_vertices = torch.multinomial(probs_norm, num_samples=1, generator=gen_gpu).squeeze(-1)
                 else:
-                    idx_vertice = int(np.argmax(probs))
+                    idx_vertices = torch.argmax(probs_norm, dim=-1)
 
-                medio = self.sphere.vertices[idx_vertice].copy()
-                if direcciones[i] @ medio < 0:
-                    medio *= -1
+                # Dirección elegida y alineación de hemisferio en paralelo
+                medio = vertices_t[idx_vertices]  # (N, 3)
+                dot = (dir_t * medio).sum(dim=-1, keepdim=True)
+                medio = torch.where(dot < 0, -medio, medio)
 
-                nueva = self.inercia * direcciones[i] + (1.0 - self.inercia) * medio
-                norma = np.linalg.norm(nueva)
+                # Mezcla con inercia
+                nueva = self.inercia * dir_t + (1.0 - self.inercia) * medio
+                norma = torch.linalg.norm(nueva, dim=-1, keepdim=True)
+                ok1 = activas_t & (norma.squeeze(-1) > 1e-12)
+                fallo1 = activas_t & ~ok1
+                if fallo1.any():
+                    activas_t[fallo1] = False
+                    dir_t[fallo1] = 0.0
 
-                if norma <= 1e-12:
-                    activas[i] = False
-                    direcciones[i] = 0.0
-                    continue
+                ant_t = torch.where(ok1.unsqueeze(-1), nueva / torch.clamp(norma, min=1e-12), ant_t)
 
-                anteriores[i] = nueva / norma
-                nueva = anteriores[i] + influencia[mapa_fila[i]]
-                norma = np.linalg.norm(nueva)
+                # Suma de influencia colectiva en GPU
+                nueva_total = ant_t + influencia_t
+                norma2 = torch.linalg.norm(nueva_total, dim=-1, keepdim=True)
+                ok2 = ok1 & (norma2.squeeze(-1) > 1e-12)
+                fallo2 = ok1 & ~ok2
+                if fallo2.any():
+                    activas_t[fallo2] = False
+                    dir_t[fallo2] = 0.0
 
-                if norma <= 1e-12:
-                    activas[i] = False
-                    direcciones[i] = 0.0
-                    continue
+                if not ok2.any():
+                    break
 
-                direcciones[i] = nueva / norma
-                posiciones[i] += self.paso * direcciones[i]
+                dir_t = torch.where(ok2.unsqueeze(-1), nueva_total / torch.clamp(norma2, min=1e-12), dir_t)
+                pos_t = torch.where(ok2.unsqueeze(-1), pos_t + self.paso * dir_t, pos_t)
 
-                indice = self._indice(posiciones[i])
-                dentro = self._dentro(indice)
+                # Comprobación de límites y máscara en GPU (redondeo alejándose de cero)
+                indices_vox = (torch.sign(pos_t) * torch.floor(torch.abs(pos_t) + 0.5)).long()
+                dentro = (indices_vox >= 0).all(dim=1) & (indices_vox < shape_t).all(dim=1)
+                idx_clamped = torch.clamp(indices_vox, torch.zeros_like(shape_t), shape_t - 1)
+                en_mask = dentro & mask_t[idx_clamped[:, 0], idx_clamped[:, 1], idx_clamped[:, 2]]
 
-                if not dentro or not self.mask[tuple(indice)]:
-                    activas[i] = False
-                    direcciones[i] = 0.0
-                    aceptadas[i] = (dentro and self.mask2[tuple(indice)] if usar_destino else True)
-                else:
-                    caminos[i].append(posiciones[i].copy())
+                salieron = ok2 & ~en_mask
+                if salieron.any():
+                    activas_t[salieron] = False
+                    dir_t[salieron] = 0.0
+                    if usar_destino:
+                        en_dest = dentro & mask2_t[idx_clamped[:, 0], idx_clamped[:, 1], idx_clamped[:, 2]]
+                        aceptadas_t[salieron] = en_dest[salieron]
+                    else:
+                        aceptadas_t[salieron] = True
 
+            # Guardar puntos nuevos de las partículas que siguen activas
+            siguen_activas_cpu = activas_t.cpu().numpy()
+            pos_nuevas_cpu = pos_t.cpu().numpy()
+            for i in np.flatnonzero(siguen_activas_cpu):
+                caminos[i].append(pos_nuevas_cpu[i].copy())
+
+        aceptadas = aceptadas_t.cpu().numpy()
         longitudes = np.array([len(c) for c in caminos])
         aceptadas = aceptadas & (longitudes >= self.min_puntos)
         return caminos, aceptadas
